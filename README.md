@@ -35,6 +35,16 @@ docker compose down
 
 `POST /auth/login` 接收 `username` 和 `password`，返回后续请求所需的 `Authorization: Bearer <access_token>`。由同一用户登记炉次、录入探针或签发盲码时，该用户不得判定该份盲样。盲杯接口用盲码查验，响应不提供炉次和模型输出。
 
+## 班次盲测选样
+
+每个班次最多盲测四炉，目标是多验模型拿不准的炉次，同时保留一炉对照。
+
+- **开班 `POST /shifts`**（`admin`/`operator`，可选 `seed` 复现随机对照）：候选池为当时**已出评分且从未发过盲码**的炉次。取模型三类预测概率中最高两类之差最小的三炉（差相同按炉次码排序），记为 `uncertain` 槽位 1–3 并按 `gap_min` 入册；再从余下候选中用种子随机抽一炉作为 `control` 槽位 4（`random_control`）。开班即在同一事务内为四炉签发 `CUP-` 盲码。返回体含每袋的炉次码、盲码、前两类概率与差值、抽选方式；`GET /shifts/{ref}` 供开班操作员核对名册。
+- **快照与下一班**：开班时把完整候选排名、概率差、随机种子与抽取下标写入班次 `snapshot`/`audit`。开班之后才出分的炉次不进入本班快照，只留给下一班；补位也只从该快照候选中产生。
+- **坏袋作废与补位**：`POST /shift-samples/{id}/void`（或 `POST /blind-panel/{盲码}/void`）把未测样袋置为 `void`，同时吊销其旧盲码；此后 `POST /blind-panel/{旧盲码}/result` 一律 409 拒收。`POST /shift-samples/{id}/replace`、`POST /shifts/{ref}/replacements`（可带 `sample_id`/`slot_no`/`blind_code`/`batch_code` 与 `Idempotency-Key`）按原抽法补一袋：不确定槽取快照中尚未占用的下一最小概率差炉，对照槽沿开班随机流继续均匀抽取。
+- **并发与重试**：补位在班次行锁内串行化，`shift_samples` 上有“每槽仅一个 active 样袋”和幂等键的部分唯一索引。两人同时对同一袋提交补位只落一袋，后到者返回同一补位；发码失败随事务回滚不留占位，重试（含相同幂等键）不会重复发码或占位。
+- **盲码隔离与审计**：杯测人仍只接触 `/blind-panel/{code}`，响应不含炉次与模型信息；品控（`admin`）通过 `GET /shifts/{ref}/audit` 查看候选排名、每炉概率差、种子、随机池/下标和全部抽选与补位流水。`operator` 可读班次名册（含派发所需盲码），审计明细随班次详情返回。
+
 | 请求 | 业务动作 |
 |---|---|
 | `GET/POST /blends` | 查看拼豆配方或登记新配方 |
@@ -43,6 +53,8 @@ docker compose down
 | `POST /calibration/references`、`GET /calibration/coverage` | 导入独立杯测历史曲线或查验校准覆盖 |
 | `POST /roasts/{code}/grade`、`GET /jobs/{id}`、`GET /roasts/{code}/score` | 异步评分并查看校准证据 |
 | `POST /roasts/{code}/panel-packet`、`GET /blind-panel/{code}`、`POST /blind-panel/{code}/result` | 用盲码派样、验样和回填感官结果 |
+| `POST /shifts`、`GET /shifts`、`GET /shifts/{ref}`、`GET /shifts/{ref}/audit` | 开班选炉：三炉概率差最小的不确定炉 + 一炉随机对照；品控查抽选审计 |
+| `POST /shift-samples/{sample_id}/void`、`POST /shift-samples/{sample_id}/replace`、`POST /shifts/{ref}/replacements` | 未测坏袋作废并吊销旧盲码，按开班快照原抽法补位（并发只补一袋、重试不重复占位） |
 | `GET/POST /roasts/{code}/disposition`、`GET /service-loadout` | 签看处置单，读门店交接单 |
 
 ## 模型与放行口径
@@ -52,7 +64,7 @@ docker compose down
 ## 技术与目录
 
 - Python 3.11、FastAPI 和 Uvicorn 提供 JSON API。PostgreSQL 保存实体和持久任务队列，Redis 支持进程心跳，Nginx 转发 HTTP。
-- `backend/domain` 内持有领域入参、炉次、轨迹、参考、模型、盲样、签单和种子。 `backend/migrations` 负责表与键约束。`backend/core` 提供 JWT、审计、事务、错误和运行状态。`backend/scripts/seed_demo.py` 支持按自然键增补演示数据。
+- `backend/domain` 内持有领域入参、炉次、轨迹、参考、模型、盲样、班次选样、签单和种子。 `backend/migrations` 负责表与键约束（`040_shift_selection.sql` 为班次、槽位与盲码吊销）。`backend/core` 提供 JWT、审计、事务、错误和运行状态。`backend/scripts/seed_demo.py` 支持按自然键增补演示数据。
 - 杯测枚举 `underdeveloped`、`balanced`、`overdeveloped` 与处置枚举 `release`、`hold` 分别出现在 `domain/contracts.py` 和对应 SQL 检查约束。
 - 本地开发可先启动 `db`、`redis`，在 `backend` 的 Python 虚拟环境安装 `requirements.txt`，设置 `PROJECT_ID=wangxu-0003`、`DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 与 `SEED_DEMO`，分别运行 `uvicorn main:app` 和 `python -m core.queue_worker`。数据库和 Redis 可用容器内网络地址或配置为本地实例；Compose 写法见 `docker-compose.yml`。
 - 环境变量清单见 `.env.example`。数据库密码和签名密钥在定制部署前改为专用随机值。

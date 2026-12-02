@@ -41,8 +41,14 @@ def issue_packet(batch_code: str, actor=Depends(allow(*PANEL_ROLES))):
 def panel_card(code: str, _actor=Depends(allow(*PANEL_ROLES))):
     with transaction() as conn:
         row = get_cup(conn, code)
+        if row["revoked_at"] is not None:
+            state = "revoked"
+        elif row["completed_at"]:
+            state = "complete"
+        else:
+            state = "pending"
         return {"code": row["code"], "issued_at": row["issued_at"],
-                "state": "complete" if row["completed_at"] else "pending",
+                "state": state,
                 "cup_class": row["cup_class"], "sensory_notes": row["sensory_notes"]}
 
 
@@ -50,15 +56,22 @@ def panel_card(code: str, _actor=Depends(allow(*PANEL_ROLES))):
 def finish_cup(code: str, body: CupIn, actor=Depends(allow(*PANEL_ROLES))):
     with transaction() as conn:
         packet = get_cup(conn, code)
+        if packet["revoked_at"] is not None:
+            raise DomainError(409, "The bag for this blind code was voided as defective; results on the old code are not accepted")
         batch = get_batch(conn, packet["batch_code"], lock=True)
         trace = get_trace(conn, batch["code"])
         if actor["id"] in {batch["registered_by"], trace["recorded_by"], packet["issued_by"]}:
             raise DomainError(409, "Cup independently of roast intake, trace capture and packet issuance")
         signed = conn.execute("""
             UPDATE blind_cups SET assessor_id=%s,cup_class=%s,sensory_notes=%s,completed_at=now()
-            WHERE code=%s AND completed_at IS NULL RETURNING code,cup_class,sensory_notes,completed_at
+            WHERE code=%s AND completed_at IS NULL AND revoked_at IS NULL RETURNING code,cup_class,sensory_notes,completed_at
             """, (actor["id"], body.cup_class.value, body.sensory_notes, code),
         ).fetchone()
         if signed is None:
             raise DomainError(409, "The blind result is already signed")
+        conn.execute(
+            "UPDATE shift_samples SET status='completed', completed_at=now() "
+            "WHERE blind_code=%s AND status='active'",
+            (code,),
+        )
         return signed
